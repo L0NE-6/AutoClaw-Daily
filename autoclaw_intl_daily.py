@@ -54,6 +54,26 @@ TASK_LIST_PATH = "/autoclaw-proxy/proxy/autoclaw-task-list"
 REFRESH_PATH = "/userapi/v1/refresh"
 REFRESH_FALLBACK_PATH = "/userapi/v1/agent-refresh"
 TASK_ID = "daily_signin"
+# 任务中心：task-list 下发的每日任务 + 桌面端 2.6 的签到卡（与任务奖励叠加）。
+# daily_inspiration_center（进入灵感中心）是官方僵尸任务：服务端只把它标成完成、
+# task-complete 只回 already_completed，从未发过积分（2026-11-26 多账号流水核实），
+# 桌面端/网页也没有入口，因此只识别、不按压。
+ZOMBIE_TASK_IDS = ("daily_inspiration_center",)
+CHECKIN_CARD_PATH = "/asset-operation/api/v1/checkin/card"
+CHECKIN_CLAIM_PATH = "/asset-operation/api/v1/checkin/claim"
+CHECKIN_CARD_VERSION = "2.6.0"
+CHECKIN_CARD_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) zwork/2.6.0 Chrome/152.0.7977.130 Electron/44.7.0 Safari/537.36")
+CARD_ALREADY_CLAIMED_CODE = 650304
+CARD_PROCESSING_CODE = 650302
+CARD_NOT_ELIGIBLE_CODE = 650301
+CARD_IDENTITY_UNAVAILABLE_CODE = 650303
+CARD_SETTLE_SECONDS = 0.8
+# user-info 只在官方桌面端 2.2.0 指纹下才记登录活跃、发活动积分（2026-11-06 实测）
+USER_INFO_DESKTOP_UA = "AutoClaw/2.2.0 (win-x64)"
+USER_INFO_DESKTOP_VERSION = "2.2.0"
+USER_INFO_DESKTOP_TM = "win-x64"
+USER_INFO_DESKTOP_CHANNEL = "AutoClaw20"
 
 APP_ID = "100003"
 APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5"
@@ -229,65 +249,397 @@ def refresh_account(account):
 
 # ---------- 上游协议 ----------
 
-def call_task_complete(account):
+def call_task_complete(account, task_id=TASK_ID):
     return request("POST", USERAPI + TASK_COMPLETE_PATH,
                    headers=signed_headers(account["access"]),
-                   body={"task_id": TASK_ID})
+                   body={"task_id": task_id})
 
 
-def task_list_hint(account):
+def list_tasks(account):
+    """GET task-list：返回任务行列表；接口不可用返回 None（调用方回退直接按压 daily_signin）。"""
     try:
         response = request("GET", USERAPI + TASK_LIST_PATH, headers=signed_headers(account["access"]))
         payload = json_of(response)
-        if payload.get("code") not in (0, None):
-            return ""
-        rows = payload.get("data")
-        if not isinstance(rows, list):
-            return ""
-        for row in rows:
-            if isinstance(row, dict) and row.get("task_id") == TASK_ID and row.get("completed") is True:
-                return "任务清单显示今日已完成"
     except Exception:
-        pass
-    return ""
+        return None
+    if response.status_code != 200:
+        return None
+    if isinstance(payload, list):
+        return payload
+    if payload.get("code") not in (0, None):
+        return None
+    rows = payload.get("data")
+    return rows if isinstance(rows, list) else None
 
 
-def do_checkin(account):
-    response = call_task_complete(account)
+def task_row_done(row):
+    if not isinstance(row, dict):
+        return False
+    return row.get("completed") is True or str(row.get("status") or "").lower() == "completed"
+
+
+def complete_task(account, task_id):
+    """按压一个任务（task-complete 幂等），token 过期时续期重试一次。"""
+    response = call_task_complete(account, task_id)
     payload = json_of(response)
     code = payload.get("code")
 
     if code in AUTH_EXPIRED_CODES or response.status_code == 401:
         if account.get("refresh"):
-            refresh_account(account)
-            response = call_task_complete(account)
+            try:
+                refresh_account(account)
+            except Exception as error:
+                return {"kind": "failed", "reward": 0, "reason": "续期失败：%s" % error}
+            response = call_task_complete(account, task_id)
             payload = json_of(response)
             code = payload.get("code")
         if code in AUTH_EXPIRED_CODES or response.status_code == 401:
-            return False, "登录态已过期，请重新登录该账号"
+            return {"kind": "failed", "reward": 0, "reason": "登录态已过期，请重新登录该账号"}
 
     if response.status_code != 200:
-        return False, "签到接口返回 HTTP %s" % response.status_code
+        return {"kind": "failed", "reward": 0, "reason": "任务接口返回 HTTP %s" % response.status_code}
+    if code == 410004:
+        return {"kind": "ineligible", "reward": 0, "reason": "账号已被封禁（410004）"}
+    if code == 810002:
+        return {"kind": "failed", "reward": 0, "reason": "上游容量限流（810002），稍后再试"}
+    if code == 810000:
+        return {"kind": "failed", "reward": 0, "reason": "积分/免费额度已用尽（810000）"}
     if code not in (0, None):
-        message = first_text(payload.get("msg"), payload.get("message")) or "签到失败"
-        return False, "签到失败 code=%s %s" % (code, message)
+        message = first_text(payload.get("msg"), payload.get("message")) or "任务失败"
+        return {"kind": "failed", "reward": 0, "reason": "任务失败 code=%s %s" % (code, message)}
 
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     already = data.get("already_completed") is True
     reported = data.get("success") is True
-    reward = data.get("reward_points") or 0
     try:
-        reward = int(reward)
+        reward = int(data.get("reward_points") or 0)
     except Exception:
         reward = 0
-
     if reward > 0 or (reported and not already):
-        return True, "签到成功，获得 %d 积分" % reward
+        return {"kind": "claimed", "reward": reward}
     if already:
-        return False, "今天已签到"
-    hint = task_list_hint(account)
-    return False, "签到未领取（%s）" % (hint or "上游未返回成功标记")
+        return {"kind": "done", "reward": 0}
+    return {"kind": "failed", "reward": 0, "reason": "上游未返回成功标记"}
 
+
+# ---------- 桌面端 2.6 签到卡（与任务奖励叠加，+300/日） ----------
+
+def valid_iso_day(value):
+    return (isinstance(value, str) and len(value) == 10 and value[4] == "-" and value[7] == "-"
+            and value.replace("-", "").isdigit())
+
+
+def card_headers(token, request_id=None):
+    timestamp = str(int(time.time()))
+    sign = hashlib.md5(("%s&%s&%s" % (APP_ID, timestamp, APP_KEY)).encode("utf-8")).hexdigest()
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": CHECKIN_CARD_UA,
+        "X-Version": CHECKIN_CARD_VERSION,
+        "X-Product": "autoclaw",
+        "X-Tm": "win",
+        "X-Lang": "zh-CN",
+        "X-Channel": "official",
+        "X-Auth-Appid": APP_ID,
+        "X-Auth-TimeStamp": timestamp,
+        "X-Auth-Sign": sign,
+        "X-Request-ID": request_id or str(uuid.uuid4()),
+        "x-trace-id": str(uuid.uuid4()),
+    }
+    if token:
+        headers["authorization"] = "Bearer %s" % strip_bearer(token)
+    return headers
+
+
+def checkin_request_id(account, biz_date):
+    """同一账号同一北京日稳定：sha256(account|biz_date) → UUID v4 形态（幂等键）。"""
+    seed = "%s|%s" % (strip_bearer(account.get("access") or account.get("token") or ""), biz_date)
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    variant = "%02x" % ((int(digest[16:18], 16) & 0x3F) | 0x80)
+    return "%s-%s-4%s-%s%s-%s" % (
+        digest[0:8], digest[8:12], digest[13:16], variant, digest[18:20], digest[20:32])
+
+
+def _positive_days(*values):
+    for value in values:
+        try:
+            number = int(value)
+        except Exception:
+            continue
+        if number > 0:
+            return number
+    return 0
+
+
+def read_checkin_card(account):
+    """GET checkin/card；不可用（非 0 / 无合法 biz_date / 请求失败）返回 None。"""
+    try:
+        response = request("GET", USERAPI + CHECKIN_CARD_PATH, headers=card_headers(account["access"]))
+        payload = json_of(response)
+    except Exception:
+        return None
+    if response.status_code != 200 or payload.get("code") not in (0, None):
+        return None
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    biz_date = str(data.get("biz_date") or "").strip()
+    if not valid_iso_day(biz_date):
+        return None
+    daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
+    streak = daily.get("streak") if isinstance(daily.get("streak"), dict) else {}
+    try:
+        claimable_amount = float(data.get("total_claimable_amount") or 0)
+    except Exception:
+        claimable_amount = 0.0
+    try:
+        claimed_amount = float(data.get("claimed_amount") or 0)
+    except Exception:
+        claimed_amount = 0.0
+    try:
+        daily_amount = float(daily.get("amount") or 0)
+    except Exception:
+        daily_amount = 0.0
+    return {
+        "biz_date": biz_date,
+        "day_not_turned": biz_date < today_key(),
+        "visible": data.get("card_visible") is True,
+        "status": str(data.get("claim_status") or "").strip().lower(),
+        "claimable_amount": claimable_amount,
+        "claimed_amount": claimed_amount,
+        "daily_amount": daily_amount,
+        "streak_days": _positive_days(
+            streak.get("current_streak_days"), streak.get("projected_current_streak_days"),
+            streak.get("days"), streak.get("count"), streak.get("streak_days")),
+    }
+
+
+def _card_readable_status(card):
+    if not card or not card.get("visible") or card.get("day_not_turned"):
+        return ""
+    return str(card.get("status") or "").lower()
+
+
+def _card_claimed_amount(data):
+    try:
+        explicit = data.get("claimed_amount")
+        if explicit is not None:
+            return float(explicit)
+    except Exception:
+        pass
+    total = 0.0
+    items = data.get("items") if isinstance(data.get("items"), list) else []
+    for item in items:
+        if isinstance(item, dict) and item.get("replayed") is not True:
+            try:
+                total += float(item.get("amount") or 0)
+            except Exception:
+                continue
+    return total
+
+
+def _verify_card_claim(account, amount, all_replayed):
+    after = read_checkin_card(account)
+    if _card_readable_status(after) == "unclaimed":
+        time.sleep(CARD_SETTLE_SECONDS)
+        after = read_checkin_card(account)
+    status = _card_readable_status(after)
+    if status == "claimed":
+        final_amount = after.get("claimed_amount") or 0
+        if final_amount <= 0:
+            final_amount = amount
+        if all_replayed or final_amount <= 0:
+            return {"kind": "done", "amount": 0, "streak_days": after.get("streak_days", 0)}
+        return {"kind": "claimed", "amount": final_amount, "streak_days": after.get("streak_days", 0)}
+    if status == "processing":
+        return {"kind": "processing", "reason": "连续签到已提交，奖励发放中，稍后再查"}
+    if status == "unclaimed":
+        return {"kind": "failed", "reason": "连续签到提交后复核卡片仍为未领取，请稍后重试"}
+    if all_replayed or amount <= 0:
+        return {"kind": "done", "amount": 0}
+    return {"kind": "claimed", "amount": amount}
+
+
+def _reconcile_card_claim(account, reason):
+    after = read_checkin_card(account)
+    status = _card_readable_status(after)
+    if status == "claimed":
+        amount = after.get("claimed_amount") or 0
+        if amount > 0:
+            return {"kind": "claimed", "amount": amount}
+        return {"kind": "done", "amount": 0}
+    if status == "processing":
+        return {"kind": "processing", "reason": "连续签到奖励发放中，稍后再查"}
+    return {"kind": "failed", "reason": "%s，请稍后重试" % reason}
+
+
+def claim_checkin_card(account):
+    card = read_checkin_card(account)
+    if not card or not card.get("visible"):
+        return {"kind": "skipped"}
+    if card.get("day_not_turned"):
+        return {"kind": "day_not_turned", "biz_date": card.get("biz_date")}
+    status = str(card.get("status") or "").lower()
+    if status == "claimed":
+        return {"kind": "done", "amount": 0, "streak_days": card.get("streak_days", 0)}
+    if status == "processing":
+        return {"kind": "processing", "reason": "连续签到奖励发放中，稍后再查"}
+
+    body = {"client_request_id": checkin_request_id(account, card.get("biz_date") or today_key())}
+    try:
+        response = request("POST", USERAPI + CHECKIN_CLAIM_PATH,
+                           headers=card_headers(account["access"]), body=body)
+        payload = json_of(response)
+    except Exception as error:
+        return _reconcile_card_claim(account, str(error))
+
+    if response.status_code == 401:
+        return {"kind": "failed", "reason": "登录态已失效，请重新登录"}
+    if response.status_code < 200 or response.status_code >= 300:
+        message = first_text(payload.get("msg"), payload.get("message")) or ("HTTP %s" % response.status_code)
+        return _reconcile_card_claim(account, message)
+
+    code = payload.get("code")
+    if code in AUTH_EXPIRED_CODES:
+        return {"kind": "failed", "reason": "登录态已失效，请重新登录"}
+    message = first_text(payload.get("msg"), payload.get("message")) or ("code=%s" % code)
+    if code == CARD_ALREADY_CLAIMED_CODE:
+        return {"kind": "done", "amount": 0}
+    if code == CARD_PROCESSING_CODE:
+        return {"kind": "processing", "reason": "连续签到奖励发放中，稍后再查"}
+    if code == CARD_NOT_ELIGIBLE_CODE:
+        return {"kind": "ineligible", "reason": message}
+    if code == CARD_IDENTITY_UNAVAILABLE_CODE:
+        return {"kind": "failed", "reason": message}
+    if code not in (0, None):
+        return _reconcile_card_claim(account, message)
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else None
+    if not data:
+        return _reconcile_card_claim(account, "领取响应格式异常")
+    result = str(data.get("result") or "").strip()
+    if result == "partial_success":
+        amount = _card_claimed_amount(data)
+        return {"kind": "failed", "reason": "部分到账%s，其余稍后重试" % (
+            " +%g" % amount if amount > 0 else "")}
+    if result != "success":
+        return _reconcile_card_claim(account, "领取结果异常（%s）" % (result or "无 result"))
+    amount = _card_claimed_amount(data)
+    items = data.get("items") if isinstance(data.get("items"), list) else []
+    all_replayed = bool(items) and all(isinstance(item, dict) and item.get("replayed") is True for item in items)
+    return _verify_card_claim(account, amount, all_replayed)
+
+
+# ---------- 任务中心汇总（任务清单 + 签到卡） ----------
+
+_OUTCOME_RANK = {"failed": 0, "processing": 1, "claimed": 2, "done": 3, "ineligible": 4, "inactive": 5, "skipped": 6}
+
+
+def _task_message(task_id, result):
+    kind = result.get("kind")
+    reward = result.get("reward") or 0
+    label = "签到" if task_id == TASK_ID else ("任务 %s" % task_id)
+    if kind == "claimed":
+        return ("%s成功，获得 %d 积分" % (label, reward)) if reward > 0 else ("%s成功" % label)
+    if kind == "done":
+        return "今天已签到" if task_id == TASK_ID else ("%s 已完成" % label)
+    if kind == "ineligible":
+        return "%s 不符合条件：%s" % (label, result.get("reason") or "")
+    if kind == "failed":
+        return "%s 失败：%s" % (label, result.get("reason") or "未知原因")
+    return ""
+
+
+def _card_message(card):
+    kind = card.get("kind")
+    streak = card.get("streak_days") or 0
+    streak_text = ("，连签 %d 天" % streak) if streak > 0 else ""
+    if kind == "claimed":
+        amount = card.get("amount") or 0
+        return "签到卡 +%g%s" % (amount, streak_text)
+    if kind == "done":
+        return "签到卡今日已领%s" % streak_text
+    if kind == "day_not_turned":
+        return "官方签到尚未跨日（服务端日期 %s），稍后自动重试" % card.get("biz_date")
+    if kind == "ineligible":
+        return "签到卡不可领（%s）" % (card.get("reason") or "")
+    if kind in ("processing", "failed"):
+        return "签到卡：%s" % (card.get("reason") or "")
+    return ""
+
+
+def run_task_center(account):
+    """任务清单（按压全部可做任务，跳过官方僵尸任务）+ 桌面端 2.6 签到卡。"""
+    rows = list_tasks(account)
+    task_results = []
+    daily_seen = False
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            task_id = first_text(row.get("task_id"))
+            if not task_id:
+                continue
+            if task_id == TASK_ID:
+                daily_seen = True
+            if task_id in ZOMBIE_TASK_IDS:
+                task_results.append({"task_id": task_id, "kind": "skipped",
+                                     "reason": "官方僵尸任务（服务端只标完成，不发积分）"})
+                continue
+            if task_row_done(row):
+                task_results.append({"task_id": task_id, "kind": "done", "reward": 0})
+                continue
+            result = complete_task(account, task_id)
+            result["task_id"] = task_id
+            task_results.append(result)
+        # 任务清单为空 / 未下发 daily_signin：仍按旧行为按压每日签到（幂等）
+        if not daily_seen:
+            result = complete_task(account, TASK_ID)
+            result["task_id"] = TASK_ID
+            task_results.append(result)
+    else:
+        result = complete_task(account, TASK_ID)
+        result["task_id"] = TASK_ID
+        task_results.append(result)
+
+    card = claim_checkin_card(account)
+
+    parts = []
+    for result in task_results:
+        if result.get("kind") == "skipped":
+            if result.get("task_id") in ZOMBIE_TASK_IDS:
+                parts.append("灵感中心任务已跳过（官方僵尸任务，不发积分）")
+            continue
+        message = _task_message(result.get("task_id") or "", result)
+        if message:
+            parts.append(message)
+    card_text = _card_message(card)
+    if card_text:
+        parts.append(card_text)
+
+    kinds = [result.get("kind") for result in task_results if result.get("kind") != "skipped"]
+    if card.get("kind") not in (None, "skipped"):
+        kinds.append(card.get("kind"))
+    outcome = "inactive"
+    if kinds:
+        outcome = min(kinds, key=lambda kind: _OUTCOME_RANK.get(kind, 5))
+
+    credit = sum(int(result.get("reward") or 0) for result in task_results if result.get("kind") == "claimed")
+    if card.get("kind") == "claimed":
+        credit += int(round(float(card.get("amount") or 0)))
+
+    return {
+        "outcome": outcome,
+        "credit": credit,
+        "message": "；".join(parts) if parts else "当前没有可做的任务",
+        "tasks": task_results,
+        "card": card,
+    }
+
+
+def do_checkin(account):
+    result = run_task_center(account)
+    ok = result["outcome"] in ("claimed", "done")
+    return ok, result["message"]
 
 
 # ---------- 活动福利（Weekly Perks / 登录奖励这类「活跃即发」活动） ----------
@@ -355,6 +707,27 @@ def promotion_status(account):
     }
 
 
+def user_info_headers(token):
+    """官方桌面端 2.2.0 指纹：只有这套头才会被记为登录活跃并发放活动积分。"""
+    timestamp = str(int(time.time()))
+    sign = hashlib.md5(("%s&%s&%s" % (APP_ID, timestamp, APP_KEY)).encode("utf-8")).hexdigest()
+    return {
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "User-Agent": USER_INFO_DESKTOP_UA,
+        "X-Version": USER_INFO_DESKTOP_VERSION,
+        "X-Tm": USER_INFO_DESKTOP_TM,
+        "X-Product": "autoclaw",
+        "X-Auth-Appid": APP_ID,
+        "X-Auth-TimeStamp": timestamp,
+        "X-Auth-Sign": sign,
+        "X-Trace-Id": uuid.uuid4().hex[:16],
+        "X-Lang": "zh-CN",
+        "X-Channel": USER_INFO_DESKTOP_CHANNEL,
+        "Authorization": "Bearer %s" % strip_bearer(token),
+    }
+
+
 def trigger_login_active(account):
     """打一发客户端启动同款的「登录」user-info，触发活动福利发放；失败只记日志。"""
     if not account.get("access"):
@@ -363,7 +736,7 @@ def trigger_login_active(account):
     body = {"source_id": "autoclaw", "device_id": account.get("device_id", "")}
     try:
         response = request("POST", USERAPI + USER_INFO_PATH,
-                           headers=signed_headers(account["access"]), body=body)
+                           headers=user_info_headers(account["access"]), body=body)
         payload = json_of(response)
         code = payload.get("code")
         if response.status_code == 200 and code in (0, None):
