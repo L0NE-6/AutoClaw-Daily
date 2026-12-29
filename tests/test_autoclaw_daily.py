@@ -185,5 +185,88 @@ class AutoClawTaskCenterTests(unittest.TestCase):
         self.assertEqual("Bearer tok-1", headers["Authorization"])
 
 
+class RetiredTaskRouteTests(unittest.TestCase):
+    def test_task_list_404_falls_back_to_claimed_card_without_card_visible(self):
+        calls = []
+
+        def fake_request(method, url, headers=None, body=None, timeout=20, retries=3):
+            calls.append((method, url, body))
+            if url.endswith(daily.TASK_LIST_PATH):
+                return FakeResponse({"message": "404 page not found"}, status_code=404)
+            if url.endswith(daily.CHECKIN_CARD_PATH):
+                # 上游卡片正文可能没有 card_visible 字段
+                return FakeResponse({"code": 0, "data": {
+                    "biz_date": today(),
+                    "claim_status": "claimed",
+                    "claimed_amount": 300,
+                    "daily": {"amount": 300, "streak": {"current_streak_days": 5}},
+                }})
+            raise AssertionError("unexpected request %s %s" % (method, url))
+
+        with mock.patch.object(daily, "request", side_effect=fake_request):
+            result = daily.run_task_center(account())
+
+        self.assertEqual("done", result["outcome"])
+        self.assertEqual(0, result["credit"])
+        self.assertIn("每日签到任务接口已下线，改用签到卡", result["message"])
+        self.assertIn("签到卡今日已领", result["message"])
+        self.assertFalse([u for m, u, b in calls if u.endswith(daily.TASK_COMPLETE_PATH)])
+
+    def test_task_complete_404_is_gone_not_failed(self):
+        def fake_request(method, url, headers=None, body=None, timeout=20, retries=3):
+            if url.endswith(daily.TASK_LIST_PATH):
+                return FakeResponse({"code": 0, "data": [
+                    {"task_id": "daily_signin", "status": "available"}]})
+            if url.endswith(daily.TASK_COMPLETE_PATH):
+                return FakeResponse({"message": "404 page not found"}, status_code=404)
+            if url.endswith(daily.CHECKIN_CARD_PATH):
+                return FakeResponse({"code": 0, "data": {
+                    "biz_date": today(), "claim_status": "claimed", "claimed_amount": 300}})
+            raise AssertionError("unexpected request %s %s" % (method, url))
+
+        with mock.patch.object(daily, "request", side_effect=fake_request):
+            result = daily.run_task_center(account())
+
+        self.assertEqual("done", result["outcome"])
+        self.assertIn("每日签到任务接口已下线，改用签到卡", result["message"])
+        self.assertEqual("gone", result["tasks"][0]["kind"])
+
+    def test_unclaimed_card_without_card_visible_is_skipped(self):
+        calls = []
+
+        def fake_request(method, url, headers=None, body=None, timeout=20, retries=3):
+            calls.append((method, url, body))
+            if url.endswith(daily.TASK_LIST_PATH):
+                return FakeResponse({"message": "404 page not found"}, status_code=404)
+            if url.endswith(daily.CHECKIN_CARD_PATH):
+                return FakeResponse({"code": 0, "data": {
+                    "biz_date": today(), "claim_status": "unclaimed", "total_claimable_amount": 300}})
+            raise AssertionError("unexpected request %s %s" % (method, url))
+
+        with mock.patch.object(daily, "request", side_effect=fake_request):
+            result = daily.run_task_center(account())
+
+        self.assertEqual("inactive", result["outcome"])
+        self.assertFalse([u for m, u, b in calls if u.endswith(daily.CHECKIN_CLAIM_PATH)])
+
+
+class AutoClawIntlRetiredRouteTests(unittest.TestCase):
+    def test_intl_task_404_and_claimed_card_without_visible(self):
+        import autoclaw_intl_daily as intl
+
+        def fake_request(method, url, headers=None, body=None, timeout=20, retries=3):
+            if url.endswith(intl.TASK_LIST_PATH):
+                return FakeResponse({"message": "404 page not found"}, status_code=404)
+            if url.endswith(intl.CHECKIN_CARD_PATH):
+                return FakeResponse({"code": 0, "data": {
+                    "biz_date": intl.today_key(), "claim_status": "claimed", "claimed_amount": 300}})
+            raise AssertionError("unexpected request %s %s" % (method, url))
+
+        with mock.patch.object(intl, "request", side_effect=fake_request):
+            result = intl.run_task_center({"note": "intl", "access": "tok-1"})
+        self.assertEqual("done", result["outcome"])
+        self.assertIn("每日签到任务接口已下线，改用签到卡", result["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

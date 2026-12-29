@@ -6,7 +6,7 @@
 
 **AutoClaw 国内版与国际版每日签到，单文件脚本、多账号、Token 续期、活动流水回读与多渠道通知。**
 
-> 当前版本：**v1.0.6**（2026-11-17） · 核心能力：国内版短信登录、国际版桌面凭据提取、每日签到、活动福利复核
+> 当前版本：**v1.1.0**（2026-12-29） · 最新更新：对齐 2026-12-18 上游变更（旧任务路由下线 → 2.6 连续签到卡），修复无 `card_visible` 的已领卡片判定
 
 [简体中文](README.md) · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
@@ -47,7 +47,7 @@
 | **输出** | 分账号签到结果、奖励积分、当天活动流水、多笔入账合计和推送摘要。 |
 | **部署** | Windows、Linux、青龙面板、GitHub Actions。 |
 | **依赖** | Python 3.8+，主流程仅需 `requests`。 |
-| **成功判据** | 签到任务返回成功或明确“今日已完成”；活动福利必须由当天积分流水复核。 |
+| **成功判据** | 2.6 连续签到卡已领取（或旧任务接口返回成功）；活动福利必须由当天积分流水复核。 |
 
 ---
 
@@ -70,13 +70,18 @@
 国内版基址为 `https://autoglm-acceleration-api.zhipuai.cn`，国际版基址为 `https://autoglm-api.autoglm.ai`。
 
 ```text
-POST /autoclaw-proxy/proxy/autoclaw-task-complete
-{"task_id": "daily_signin"}
+GET  /asset-operation/api/v1/checkin/card
+POST /asset-operation/api/v1/checkin/claim
+     {"client_request_id": "<uuid>"}          # 2.6 连续签到卡（2026-12-18 起主路径）
 
-GET  /autoclaw-proxy/proxy/autoclaw-task-list
+GET  /autoclaw-proxy/proxy/autoclaw-task-list      # 旧任务接口，2026-12-18 起已下线（404）
+POST /autoclaw-proxy/proxy/autoclaw-task-complete
+     {"task_id": "daily_signin"}
 GET  /agent-assetmgr/api/v1/ledgers_std?asset_type=point&wallet_type=all
 POST /userapi/v1/user-info
 ```
+
+2026-12-18 起国内网关撤掉了 `autoclaw-task-list` / `autoclaw-task-complete`（回 `404 page not found`），海外网关的 `task-complete` 也回 404。脚本把 404 记为「已下线」而非失败，当天签到由 2.6 连续签到卡完成；签到卡 `claim_status=claimed` 时即使正文没有 `card_visible` 也判今日已领。
 
 签到接口成功后，脚本读取当天积分流水。活动福利以 `metadata.event_type` 的以下前缀为主要判据：
 
@@ -301,7 +306,7 @@ AutoClaw-Daily/
 <a id="release"></a>
 ## 📦 版本与发布
 
-- 当前版本：`v1.0.6`，修复国内版短信登录路径、验证码类型和桌面平台参数。
+- 当前版本：`v1.1.0`，任务中心补全 + 对齐 2026-12-18 上游变更（旧任务路由下线 → 2.6 连续签到卡）与无 `card_visible` 已领卡判定。
 - 历史版本保留在 [Releases](https://github.com/L0NE-6/AutoClaw-Daily/releases)。
 - 每次发布包含完整包、脚本单文件与校验文件。
 - 变更记录见 [CHANGELOG.md](CHANGELOG.md)。

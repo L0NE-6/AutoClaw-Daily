@@ -4,9 +4,10 @@
 ------------------------------------------------------------
 
 📌 功能
-   AutoClaw 桌面端「每日签到」Banner 走的是通用任务接口：
-   · POST {userapi}/autoclaw-proxy/proxy/autoclaw-task-complete  {"task_id":"daily_signin"}
-   · GET  {userapi}/autoclaw-proxy/proxy/autoclaw-task-list       失败归因（只读）
+   AutoClaw 桌面端 2.6「连续签到卡片」为主（2026-12-18 起旧任务路由已下线）：
+   · GET  {userapi}/asset-operation/api/v1/checkin/card          读今日签到卡
+   · POST {userapi}/asset-operation/api/v1/checkin/claim         未领则领取（幂等）
+   · GET/POST {userapi}/autoclaw-proxy/proxy/autoclaw-task-list|complete  旧任务接口，仅兜底
    token 过期（code 400000 / 410000）时自动用 refresh_token 续期。
 
 🔑 环境变量
@@ -58,6 +59,9 @@ TASK_ID = "daily_signin"
 # daily_inspiration_center（进入灵感中心）是官方僵尸任务：服务端只把它标成完成、
 # task-complete 只回 already_completed，从未发过积分（2026-11-26 多账号流水核实），
 # 桌面端/网页也没有入口，因此只识别、不按压。
+# 2026-12-18 起上游撤掉 autoclaw-task-list / task-complete 两条任务路由（签到改走 2.6 签到卡），
+# 404 是「已下线」而非本次失败，重试也不会有，签到由签到卡完成。
+TASKS_GONE = object()
 ZOMBIE_TASK_IDS = ("daily_inspiration_center",)
 CHECKIN_CARD_PATH = "/asset-operation/api/v1/checkin/card"
 CHECKIN_CLAIM_PATH = "/asset-operation/api/v1/checkin/claim"
@@ -256,12 +260,14 @@ def call_task_complete(account, task_id=TASK_ID):
 
 
 def list_tasks(account):
-    """GET task-list：返回任务行列表；接口不可用返回 None（调用方回退直接按压 daily_signin）。"""
+    """GET task-list：返回任务行列表；404 返回 TASKS_GONE（路由已撤）；其余不可用返回 None。"""
     try:
         response = request("GET", USERAPI + TASK_LIST_PATH, headers=signed_headers(account["access"]))
         payload = json_of(response)
     except Exception:
         return None
+    if response.status_code == 404:
+        return TASKS_GONE
     if response.status_code != 200:
         return None
     if isinstance(payload, list):
@@ -296,6 +302,8 @@ def complete_task(account, task_id):
         if code in AUTH_EXPIRED_CODES or response.status_code == 401:
             return {"kind": "failed", "reward": 0, "reason": "登录态已过期，请重新登录该账号"}
 
+    if response.status_code == 404:
+        return {"kind": "gone", "reward": 0, "reason": "任务接口已下线（HTTP 404）"}
     if response.status_code != 200:
         return {"kind": "failed", "reward": 0, "reason": "任务接口返回 HTTP %s" % response.status_code}
     if code == 410004:
@@ -414,9 +422,15 @@ def read_checkin_card(account):
 
 
 def _card_readable_status(card):
-    if not card or not card.get("visible") or card.get("day_not_turned"):
+    if not card or card.get("day_not_turned"):
         return ""
-    return str(card.get("status") or "").lower()
+    status = str(card.get("status") or "").lower()
+    # 今日已领就是已签到：上游部分卡片正文没有 card_visible 字段，不能因此读成「无活动」。
+    if status == "claimed":
+        return "claimed"
+    if not card.get("visible"):
+        return ""
+    return status
 
 
 def _card_claimed_amount(data):
@@ -474,13 +488,16 @@ def _reconcile_card_claim(account, reason):
 
 def claim_checkin_card(account):
     card = read_checkin_card(account)
-    if not card or not card.get("visible"):
+    if not card:
+        return {"kind": "skipped"}
+    status = str(card.get("status") or "").lower()
+    # 今日已领 → done，不论卡片是否带 card_visible（任务接口已下线，卡片是唯一凭据）。
+    if status == "claimed":
+        return {"kind": "done", "amount": 0, "streak_days": card.get("streak_days", 0)}
+    if not card.get("visible"):
         return {"kind": "skipped"}
     if card.get("day_not_turned"):
         return {"kind": "day_not_turned", "biz_date": card.get("biz_date")}
-    status = str(card.get("status") or "").lower()
-    if status == "claimed":
-        return {"kind": "done", "amount": 0, "streak_days": card.get("streak_days", 0)}
     if status == "processing":
         return {"kind": "processing", "reason": "连续签到奖励发放中，稍后再查"}
 
@@ -572,7 +589,11 @@ def run_task_center(account):
     rows = list_tasks(account)
     task_results = []
     daily_seen = False
-    if isinstance(rows, list):
+    gone_seen = rows is TASKS_GONE
+    if rows is TASKS_GONE:
+        # 任务路由已撤：直接走 2.6 签到卡，不把 404 当成签到失败。
+        pass
+    elif isinstance(rows, list):
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -609,14 +630,20 @@ def run_task_center(account):
             if result.get("task_id") in ZOMBIE_TASK_IDS:
                 parts.append("灵感中心任务已跳过（官方僵尸任务，不发积分）")
             continue
+        if result.get("kind") == "gone":
+            gone_seen = True
+            continue
         message = _task_message(result.get("task_id") or "", result)
         if message:
             parts.append(message)
+    if gone_seen:
+        parts.append("每日签到任务接口已下线，改用签到卡")
     card_text = _card_message(card)
     if card_text:
         parts.append(card_text)
 
-    kinds = [result.get("kind") for result in task_results if result.get("kind") != "skipped"]
+    kinds = [result.get("kind") for result in task_results
+             if result.get("kind") not in ("skipped", "gone")]
     if card.get("kind") not in (None, "skipped"):
         kinds.append(card.get("kind"))
     outcome = "inactive"
